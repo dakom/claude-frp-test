@@ -246,6 +246,61 @@ describe("reactive signals", () => {
       }
     }));
 
+  /**
+   * Push-pull optimisation: when an intermediate computed produces the
+   * same value after recomputation, downstream signals should NOT
+   * recompute and listeners should NOT fire.
+   */
+  it("should skip downstream recomputation when intermediate value is unchanged", async () => {
+    const source = mutable(5);
+
+    let intermediateCount = 0;
+    const intermediate = signal(() => {
+      ++intermediateCount;
+      // Coarse-grained: many source values map to the same output
+      return source.value > 0 ? "positive" : "negative";
+    });
+
+    let downstreamCount = 0;
+    const downstream = signal(() => {
+      ++downstreamCount;
+      return intermediate.value + "!";
+    });
+
+    let listenerCalls = 0;
+    let lastValue = "";
+    listen(downstream, (v) => {
+      ++listenerCalls;
+      lastValue = v;
+    });
+
+    expect(intermediateCount).toBe(1);
+    expect(downstreamCount).toBe(1);
+    expect(listenerCalls).toBe(1);
+    expect(lastValue).toBe("positive!");
+
+    // Source changes, but intermediate produces the same value ("positive")
+    source.value = 10;
+    await Promise.resolve();
+
+    // Intermediate MUST recompute (its direct source changed)
+    expect(intermediateCount).toBe(2);
+    // Downstream should NOT recompute (intermediate value unchanged)
+    expect(downstreamCount).toBe(1);
+    // Listener should NOT fire (no actual value change)
+    expect(listenerCalls).toBe(1);
+    expect(lastValue).toBe("positive!");
+
+    // Now actually change the intermediate's output
+    source.value = -1;
+    await Promise.resolve();
+
+    expect(intermediateCount).toBe(3);
+    expect(downstreamCount).toBe(2);
+    expect(listenerCalls).toBe(2);
+    expect(lastValue).toBe("negative!");
+  });
+
   it("should re-track dependencies on recomputation", async () => {
     const toggle = mutable(true);
     const left = mutable("L");
