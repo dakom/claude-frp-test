@@ -2,6 +2,20 @@
 
 A TypeScript library project scaffolded for AI-assisted development with Claude Code.
 
+This project was originally started with the following prompt:
+
+```
+This is an empty directory with nothing but git init
+
+I want you to scaffold it such that it's ready for:
+
+Putting agent instructions and skills and anything else that's helpful for you to vibecode a whole project
+A README.md describing exactly what goes where and how to add more instructions for anyone starting in the repo or wanting to build more
+A .gitignore that properly ignores common OS files across Windows, Linux, and OSX
+Initial setup for developing a Typescript library, with unit tests and a bundler. Use whatever tooling you think is best (bun, npm, ts-node, webpack, rollup... whatever)
+After this is setup, I'll start giving you clearer instructions in those files for how to continue and what to build
+```
+
 ## Getting Started
 
 ```bash
