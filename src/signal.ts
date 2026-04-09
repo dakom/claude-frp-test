@@ -87,8 +87,12 @@ class ChangedBinding implements Listener {
 abstract class SignalBase<A> implements Signal<A> {
   epoch = 0;
 
-  /** Computed signals that read this signal (downstream dependents). */
-  protected consumers = new Set<ComputedImpl<unknown>>();
+  /**
+   * Downstream computed signals that depend on this signal, held via
+   * WeakRef so that unreferenced computeds can be garbage-collected
+   * even if this source signal remains alive.
+   */
+  protected consumers = new Set<WeakRef<ComputedImpl<unknown>>>();
 
   /** Active onChanged subscriptions on this signal. */
   protected bindings = new Set<ChangedBinding>();
@@ -105,14 +109,14 @@ abstract class SignalBase<A> implements Signal<A> {
     return binding;
   }
 
-  /** Register a computed signal as a downstream consumer. */
-  addConsumer(consumer: ComputedImpl<unknown>): void {
-    this.consumers.add(consumer);
+  /** Register a computed signal as a downstream consumer (via its cached WeakRef). */
+  addConsumer(ref: WeakRef<ComputedImpl<unknown>>): void {
+    this.consumers.add(ref);
   }
 
-  /** Remove a downstream consumer (called when dependencies are re-tracked). */
-  removeConsumer(consumer: ComputedImpl<unknown>): void {
-    this.consumers.delete(consumer);
+  /** Remove a downstream consumer's WeakRef (called when dependencies are re-tracked). */
+  removeConsumer(ref: WeakRef<ComputedImpl<unknown>>): void {
+    this.consumers.delete(ref);
   }
 
   /** Remove an onChanged binding (called on Listener.cancel()). */
@@ -138,8 +142,14 @@ abstract class SignalBase<A> implements Signal<A> {
    * - onChanged bindings are enqueued for the next microtask flush.
    */
   protected propagate(): void {
-    for (const consumer of this.consumers) {
-      consumer.markDirty();
+    for (const ref of this.consumers) {
+      const consumer = ref.deref();
+      if (consumer) {
+        consumer.markDirty();
+      } else {
+        // Consumer was garbage-collected — prune the dead WeakRef
+        this.consumers.delete(ref);
+      }
     }
     if (this.bindings.size > 0) {
       for (const binding of this.bindings) {
@@ -194,8 +204,16 @@ class ComputedImpl<A> extends SignalBase<A> {
   /** The set of signals this computed reads from (its upstream sources). */
   private sources = new Set<SignalBase<unknown>>();
 
+  /**
+   * A single cached WeakRef to this instance, shared across all source
+   * subscriptions. Sources store this ref (not a strong pointer), so
+   * the computed can be GC'd when user code drops its reference.
+   */
+  private readonly selfRef: WeakRef<ComputedImpl<unknown>>;
+
   constructor(private fn: () => A) {
     super();
+    this.selfRef = new WeakRef(this as ComputedImpl<unknown>);
   }
 
   get value(): A {
@@ -212,7 +230,7 @@ class ComputedImpl<A> extends SignalBase<A> {
    */
   recordSource(source: SignalBase<unknown>): void {
     this.sources.add(source);
-    source.addConsumer(this as ComputedImpl<unknown>);
+    source.addConsumer(this.selfRef);
   }
 
   /**
@@ -232,9 +250,9 @@ class ComputedImpl<A> extends SignalBase<A> {
    * which signals are read during fn().
    */
   private recompute(): void {
-    // Unsubscribe from previous sources
+    // Unsubscribe from previous sources using our cached WeakRef
     for (const source of this.sources) {
-      source.removeConsumer(this as ComputedImpl<unknown>);
+      source.removeConsumer(this.selfRef);
     }
     this.sources.clear();
 
