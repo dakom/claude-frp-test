@@ -167,6 +167,85 @@ describe("reactive signals", () => {
     expect(fired).toBe(true);
   });
 
+  /**
+   * Verbatim transcription of the spec test from
+   * .claude/instructions/unit-tests.md — uses setTimeout like
+   * the original to prove the microtask flush fires before it.
+   */
+  it("spec: exact test from instructions (setTimeout variant)", () =>
+    new Promise<void>((resolve, reject) => {
+      try {
+        const a = mutable(5);
+        const b = mutable(10);
+
+        let c_changed = 0;
+
+        const c = signal(() => {
+          ++c_changed;
+          return b.value + 30;
+        });
+
+        let d_changed = 0;
+
+        const d = signal(() => {
+          ++d_changed;
+          return a.value + b.value * c.value;
+        });
+
+        expect(c_changed).toBe(0);
+        expect(d_changed).toBe(0);
+
+        let listen_changed = 0;
+
+        listen(d, (value) => {
+          ++listen_changed;
+
+          if (listen_changed === 1) {
+            expect(value).toBe(405);
+            expect(c_changed).toBe(1);
+            expect(d_changed).toBe(1);
+          } else if (listen_changed === 2) {
+            expect(value).toBe(1197);
+            expect(c_changed).toBe(2);
+            expect(d_changed).toBe(2);
+          } else {
+            expect.unreachable("listener fired more than twice");
+          }
+        });
+
+        expect(c_changed).toBe(1);
+        expect(d_changed).toBe(1);
+        expect(listen_changed).toBe(1);
+        expect(a.value).toBe(5);
+        expect(b.value).toBe(10);
+        expect(c.value).toBe(40);
+        expect(d.value).toBe(405);
+        expect(c_changed).toBe(1);
+        expect(d_changed).toBe(1);
+        expect(listen_changed).toBe(1);
+
+        a.value = 53;
+        b.value = 22;
+
+        expect(a.value).toBe(53);
+        expect(b.value).toBe(22);
+        expect(c_changed).toBe(1);
+        expect(d_changed).toBe(1);
+        expect(listen_changed).toBe(1);
+
+        setTimeout(() => {
+          try {
+            expect(listen_changed).toBe(2);
+            resolve();
+          } catch (e) {
+            reject(e);
+          }
+        }, 1000);
+      } catch (e) {
+        reject(e);
+      }
+    }));
+
   it("should re-track dependencies on recomputation", async () => {
     const toggle = mutable(true);
     const left = mutable("L");
