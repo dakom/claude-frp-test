@@ -1,10 +1,35 @@
 import type { Signal, Mutable, Listener } from "./types";
 
 // ============================================================
+// Signal State (push-pull reactivity)
+// ============================================================
+
+/**
+ * Three-state lifecycle for computed signals:
+ *
+ *   CLEAN ──(push)──► CHECK ──(pull: source changed)──► DIRTY
+ *     ▲                │                                   │
+ *     │                └──(pull: no change)─────────────────┘
+ *     └─────────────(recompute / verify)───────────────────┘
+ *
+ * - CLEAN: cached value is current — return immediately.
+ * - CHECK: an upstream source *may* have changed. Pull each source
+ *   to verify; if none actually changed, transition back to CLEAN
+ *   without recomputing (this is the key optimisation).
+ * - DIRTY: the signal definitely needs recomputation (either it has
+ *   never been evaluated, or a source was verified to have changed).
+ */
+const enum SignalState {
+  CLEAN = 0,
+  CHECK = 1,
+  DIRTY = 2,
+}
+
+// ============================================================
 // Global Reactive Runtime State
 // ============================================================
 
-/** Monotonically increasing counter — each mutation gets a unique stamp. */
+/** Monotonically increasing counter — each value change gets a unique stamp. */
 let globalEpoch = 0;
 
 /**
@@ -37,7 +62,7 @@ function scheduleFlush(): void {
 
 /**
  * Fire all queued onChanged callbacks. Each callback may read signal
- * values, which lazily recomputes any dirty computed signals.
+ * values, which lazily triggers the pull phase for dirty/check signals.
  */
 function flush(): void {
   flushScheduled = false;
@@ -82,7 +107,7 @@ class ChangedBinding implements Listener {
 /**
  * Abstract base providing the reactive wiring shared by both mutable
  * and computed signals: consumer tracking, onChanged subscriptions,
- * and dirty-propagation helpers.
+ * and change-propagation helpers.
  */
 abstract class SignalBase<A> implements Signal<A> {
   epoch = 0;
@@ -107,6 +132,15 @@ abstract class SignalBase<A> implements Signal<A> {
     const binding = new ChangedBinding(f, this as SignalBase<unknown>);
     this.bindings.add(binding);
     return binding;
+  }
+
+  /**
+   * Ensure this signal's value is fully up-to-date. No-op for
+   * mutables (always current); overridden by ComputedImpl to
+   * trigger the pull-phase verification.
+   */
+  ensureUpToDate(): void {
+    /* Mutables are always current — nothing to do. */
   }
 
   /** Register a computed signal as a downstream consumer (via its cached WeakRef). */
@@ -135,17 +169,17 @@ abstract class SignalBase<A> implements Signal<A> {
   }
 
   /**
-   * Notify downstream consumers and onChanged subscribers that
-   * this signal's value has (or may have) changed.
+   * Push-phase: notify downstream consumers and onChanged subscribers
+   * that this signal's value has (or may have) changed.
    *
-   * - Computed consumers are marked dirty (propagating transitively).
+   * - Computed consumers receive a CHECK mark (propagating transitively).
    * - onChanged bindings are enqueued for the next microtask flush.
    */
   protected propagate(): void {
     for (const ref of this.consumers) {
       const consumer = ref.deref();
       if (consumer) {
-        consumer.markDirty();
+        consumer.markCheck();
       } else {
         // Consumer was garbage-collected — prune the dead WeakRef
         this.consumers.delete(ref);
@@ -167,7 +201,7 @@ abstract class SignalBase<A> implements Signal<A> {
 /**
  * A leaf signal whose value is set directly. Writing a new value
  * (that differs by Object.is) increments the global epoch and
- * propagates dirtiness through the reactive graph.
+ * pushes CHECK notifications through the reactive graph.
  */
 class MutableImpl<A> extends SignalBase<A> implements Mutable<A> {
   constructor(private _value: A) {
@@ -193,16 +227,29 @@ class MutableImpl<A> extends SignalBase<A> implements Mutable<A> {
 
 /**
  * A derived signal whose value is lazily computed from a function
- * that may read other signals. Dependencies are automatically
- * tracked during evaluation and re-tracked on each recomputation,
- * so dynamic dependency graphs are supported.
+ * that may read other signals.
+ *
+ * Uses push-pull reactivity:
+ * - **Push**: when an upstream source changes, this signal is marked
+ *   CHECK (not immediately recomputed). CHECK propagates transitively
+ *   to all downstream consumers.
+ * - **Pull**: when .value is read, the signal walks its source list
+ *   to verify whether any source actually produced a new value. If
+ *   no source changed, the signal transitions directly back to CLEAN
+ *   without re-executing fn() — avoiding unnecessary recomputation
+ *   in deep/wide graphs.
  */
 class ComputedImpl<A> extends SignalBase<A> {
   private _value: A | undefined = undefined;
-  private dirty = true;
+  private state: SignalState = SignalState.DIRTY;
 
-  /** The set of signals this computed reads from (its upstream sources). */
-  private sources = new Set<SignalBase<unknown>>();
+  /**
+   * Maps each upstream source to the epoch we last observed when
+   * evaluating fn(). During the pull phase we compare each source's
+   * current epoch against its recorded epoch to decide whether a
+   * recomputation is actually necessary.
+   */
+  private sourceVersions = new Map<SignalBase<unknown>, number>();
 
   /**
    * A single cached WeakRef to this instance, shared across all source
@@ -217,44 +264,92 @@ class ComputedImpl<A> extends SignalBase<A> {
   }
 
   get value(): A {
-    this.trackAccess();
-    if (this.dirty) {
-      this.recompute();
+    // Update BEFORE tracking: the parent computation must record
+    // our post-update epoch, not a stale pre-evaluation epoch.
+    if (this.state !== SignalState.CLEAN) {
+      this.update();
     }
+    this.trackAccess();
     return this._value as A;
+  }
+
+  /**
+   * Ensure this computed's value is fully up-to-date (pull phase).
+   * Called by downstream computeds verifying their sources, and
+   * by the value getter.
+   */
+  override ensureUpToDate(): void {
+    if (this.state !== SignalState.CLEAN) {
+      this.update();
+    }
   }
 
   /**
    * Record a signal as a source dependency. Called by trackAccess()
    * on the source signal when this computed is the activeComputation.
+   * Stores the source's current epoch for later verification.
    */
   recordSource(source: SignalBase<unknown>): void {
-    this.sources.add(source);
+    this.sourceVersions.set(source, source.epoch);
     source.addConsumer(this.selfRef);
   }
 
   /**
-   * Mark this computed as needing recomputation and propagate
-   * dirtiness to downstream consumers. Short-circuits if already
-   * dirty to avoid redundant traversal in diamond dependency graphs.
+   * Push-phase entry point: mark this computed as potentially stale.
+   * Only transitions from CLEAN → CHECK; if already CHECK or DIRTY,
+   * short-circuits to prevent redundant traversal in diamond graphs.
    */
-  markDirty(): void {
-    if (this.dirty) return;
-    this.dirty = true;
+  markCheck(): void {
+    if (this.state !== SignalState.CLEAN) return;
+    this.state = SignalState.CHECK;
     this.propagate();
+  }
+
+  /**
+   * Pull-phase: verify whether this signal actually needs to recompute.
+   *
+   * CHECK path:
+   *   1. Recursively ensure each source is up-to-date (pull).
+   *   2. Compare each source's epoch against the recorded snapshot.
+   *   3. If ANY source changed → transition to DIRTY and recompute.
+   *   4. If NO source changed → transition directly to CLEAN (skip fn()).
+   *
+   * DIRTY path:
+   *   Recompute unconditionally (initial evaluation, or verified stale).
+   */
+  private update(): void {
+    if (this.state === SignalState.CHECK) {
+      // Pull: walk sources to see if any actually changed
+      for (const [source, lastEpoch] of this.sourceVersions) {
+        // Recursively ensure the source is current before inspecting
+        source.ensureUpToDate();
+        if (source.hasChanged(lastEpoch)) {
+          // At least one source produced a new value — must recompute
+          this.state = SignalState.DIRTY;
+          break;
+        }
+      }
+    }
+
+    if (this.state === SignalState.DIRTY) {
+      this.recompute();
+    }
+
+    this.state = SignalState.CLEAN;
   }
 
   /**
    * Re-evaluate the computation function. Old source subscriptions
    * are torn down first, then new ones are established by tracking
-   * which signals are read during fn().
+   * which signals are read during fn(). Each source's epoch is
+   * recorded for future pull-phase comparisons.
    */
   private recompute(): void {
     // Unsubscribe from previous sources using our cached WeakRef
-    for (const source of this.sources) {
+    for (const source of this.sourceVersions.keys()) {
       source.removeConsumer(this.selfRef);
     }
-    this.sources.clear();
+    this.sourceVersions.clear();
 
     // Evaluate with dependency tracking
     const prev = activeComputation;
@@ -267,7 +362,6 @@ class ComputedImpl<A> extends SignalBase<A> {
       }
     } finally {
       activeComputation = prev;
-      this.dirty = false;
     }
   }
 }
@@ -296,12 +390,21 @@ export const computed: <A>(f: () => A) => Signal<A> = signal;
 /**
  * Subscribe to a signal's value. The callback fires immediately
  * with the current value, then again (asynchronously, via microtask
- * batch) whenever the value changes. Returns a Listener handle
- * for unsubscribing.
+ * batch) whenever the value changes. Consecutive notifications
+ * with the same value (by Object.is) are suppressed.
+ *
+ * Returns a Listener handle for unsubscribing.
  */
 export function listen<A>(sig: Signal<A>, f: (value: A) => void): Listener {
   // Immediate invocation with current value
-  f(sig.value);
-  // Asynchronous change subscription
-  return sig.onChanged(() => f(sig.value));
+  let lastValue = sig.value;
+  f(lastValue);
+  // Asynchronous change subscription with deduplication
+  return sig.onChanged(() => {
+    const newValue = sig.value;
+    if (!Object.is(newValue, lastValue)) {
+      lastValue = newValue;
+      f(newValue);
+    }
+  });
 }
